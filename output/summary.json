@@ -1,0 +1,51 @@
+{
+  "deal": "BANK 2017-BNK9",
+  "treasury_10y_date": "2026-12-10",
+  "treasury_10y": 0.0493,
+  "reconciliation": {
+    "tape_active_note_rows": 40,
+    "tape_actual_balance": 775066437.8199999,
+    "tape_scheduled_balance": 772455936.7099999,
+    "trustee_10d_loan_count": 40,
+    "trustee_10d_scheduled_balance": 772455936.71,
+    "count_matches": true,
+    "scheduled_balance_diff": -0.0,
+    "actual_minus_scheduled": 2610501.11
+  },
+  "base": {
+    "loans_in_window": 30,
+    "balance_in_window": 579493382.4543719,
+    "fail_count": 8,
+    "fail_balance": 222438963.69507498,
+    "fail_gap": 88366277.56067891,
+    "marginal_count": 3,
+    "marginal_balance": 51861612.85907267,
+    "total_gap": 90456628.42421617,
+    "binding_mix": {
+      "LTV": 8,
+      "DSCR": 3
+    },
+    "binding_mix_all": {
+      "LTV": 23,
+      "DSCR": 7
+    }
+  },
+  "stress": {
+    "loans_in_window": 30,
+    "balance_in_window": 579493382.4543719,
+    "fail_count": 12,
+    "fail_balance": 340700576.55414766,
+    "fail_gap": 129978925.341746,
+    "marginal_count": 8,
+    "marginal_balance": 96845935.286245,
+    "total_gap": 133459693.06286527,
+    "binding_mix": {
+      "LTV": 16,
+      "DSCR": 4
+    },
+    "binding_mix_all": {
+      "LTV": 23,
+      "DSCR": 7
+    }
+  }
+}
