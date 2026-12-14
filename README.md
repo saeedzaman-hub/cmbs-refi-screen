@@ -2,7 +2,7 @@
 
 **Question:** In this CMBS deal, which loans mature in the next 24 months, and which of them cannot refinance at today's rates and lending standards? How big is the refinance gap?
 
-**Live app:** _add Streamlit link_ | **Credit note:** [output/credit_note_BANK2017-BNK9.pdf](output/credit_note_BANK2017-BNK9.pdf)
+**Live app:** [cmbs-refi-screen-szaman.streamlit.app](https://cmbs-refi-screen-szaman.streamlit.app/) | **Credit note:** [output/credit_note_BANK2017-BNK9.pdf](output/credit_note_BANK2017-BNK9.pdf)
 
 ## Findings (base case, November 2026 remittance)
 
