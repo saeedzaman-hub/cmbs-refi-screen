@@ -94,9 +94,9 @@ def prepare(loans: pd.DataFrame) -> pd.DataFrame:
     asof = df["reporting_date"].max()
     df["months_to_maturity"] = df["maturity_date"].apply(lambda d: months_between(asof, d))
     df["fin_age_months"] = df["fin_end"].apply(lambda d: months_between(d, asof) if pd.notna(d) else np.nan)
-    df["noi_annual"] = df["noi_period"] * 12 / df["fin_months"]
-    df["ncf_annual"] = df["ncf_period"] * 12 / df["fin_months"]
     df["annualized"] = df["fin_months"] < 12
+    df["partial_financials"] = (df["num_properties_reported"].fillna(1) > 1) & (
+        df["props_with_financials"].fillna(0) < df["num_properties_reported"].fillna(1)) & ~df["is_defeased"]
     return df
 
 
@@ -108,7 +108,8 @@ def run_screen(df: pd.DataFrame, a: dict = None, stress: dict = None) -> pd.Data
     income = out["noi_annual"] if a["income_basis"] == "NOI" else out["ncf_annual"]
     income = income * (1 + stress["noi_pct"])
     out["income_used"] = income
-    out["in_window"] = out["months_to_maturity"].between(0, a["window_months"])
+    # Loans already past maturity and still outstanding count as in the window
+    out["in_window"] = out["months_to_maturity"] <= a["window_months"]
 
     terms = out["property_type_code"].map(lambda c: a["terms"].get(c, a["terms"]["98"]))
     out["new_rate"] = a["treasury_10y"] + terms.map(lambda t: t["spread"]) + stress["rate_bp"] / 10000
@@ -125,7 +126,7 @@ def run_screen(df: pd.DataFrame, a: dict = None, stress: dict = None) -> pd.Data
     out["implied_value"] = income / out["cap_rate"]
     out["max_loan_ltv"] = out["implied_value"] * out["max_ltv"] * share
     tests = out[["max_loan_dscr", "max_loan_dy", "max_loan_ltv"]]
-    out["max_new_loan"] = tests.min(axis=1, skipna=False)
+    out["max_new_loan"] = tests.min(axis=1, skipna=False).clip(lower=0)  # negative income supports no debt
     has_data = tests.notna().all(axis=1)
     out["binding_constraint"] = None
     out.loc[has_data, "binding_constraint"] = tests[has_data].idxmin(axis=1).map(
@@ -144,6 +145,8 @@ def run_screen(df: pd.DataFrame, a: dict = None, stress: dict = None) -> pd.Data
             return "Excluded: defeased"
         if pd.isna(r["refi_gap"]):
             return "No data"
+        if r.get("partial_financials", False):
+            return "Partial data"
         if r["refi_gap"] <= 0:
             return "Pass"
         if r["gap_pct"] < a["marginal_band"]:
@@ -165,6 +168,12 @@ def run_screen(df: pd.DataFrame, a: dict = None, stress: dict = None) -> pd.Data
             n.append(f"NOI annualized from {int(r['fin_months'])} months")
         if pd.notna(r["fin_age_months"]) and r["fin_age_months"] > a["stale_months"]:
             n.append(f"financials {int(r['fin_age_months'])} months old")
+        if r.get("partial_financials", False):
+            n.append(f"financials for only {int(r['props_with_financials'])} of {int(r['num_properties_reported'])} properties")
+        if r["months_to_maturity"] < 0:
+            n.append(f"already past maturity ({r['maturity_date']:%b %Y})")
+        if pd.notna(r["income_used"]) and r["income_used"] <= 0:
+            n.append("negative income")
         if r["trust_share"] < 0.999:
             n.append(f"pari passu, trust holds ~{r['trust_share']:.0%} of loan")
         if r["payment_status_code"] not in ("0", None) and pd.notna(r["payment_status_code"]):
@@ -195,7 +204,10 @@ def summarize(res: pd.DataFrame) -> dict:
         "fail_gap": float(fails["refi_gap"].sum()),
         "marginal_count": int(len(marg)),
         "marginal_balance": float(marg["balance_at_maturity"].sum()),
-        "total_gap": float(w["refi_gap"].clip(lower=0).sum()),
+        "total_gap": float(w.loc[w["result"].isin(["Fail", "Marginal"]), "refi_gap"].sum()),
+        "partial_count": int((w["result"] == "Partial data").sum()),
+        "no_data_count": int((w["result"] == "No data").sum()),
+        "matured_count": int((w["months_to_maturity"] < 0).sum()),
         "binding_mix": w.loc[w["result"].isin(["Fail", "Marginal"]), "binding_constraint"].value_counts().to_dict(),
         "binding_mix_all": w["binding_constraint"].value_counts().to_dict(),
     }

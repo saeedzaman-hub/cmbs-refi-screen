@@ -1,91 +1,102 @@
-"""Parse an Exhibit 102 CMBS asset data file into clean pandas tables.
+"""Parse any CMBS Exhibit 102 asset data file into a clean loan table.
 
-Exhibit 102 structure (Reg AB II, Schedule AL Item 2):
-  <assetData>
-    <assets>                 one block per loan (assetNumber "7")
-      loan-level tags ...    balance, rate, maturity, payment status
-      <property> ... </property>   property tags: NOI, DSCR, occupancy, type
-    </assets>
-    <assets>                 portfolio loans add one block per property
-      assetNumber "13-001"   with only a <property> section
-    </assets>
+Exhibit 102 (Reg AB II, Schedule AL Item 2) is the same schema for every public
+CMBS deal, but issuers lay out portfolio loans in two ways:
 
-Tag names below are copied from the filing itself. Capitalization is not
-consistent in the SEC schema (e.g. DefeasedStatusCode), so do not "fix" them.
+  Style A (e.g. BANK, Wells Fargo, Citi):
+    <assets> assetNumber "13"      loan tags + one <property> with roll-up financials
+    <assets> assetNumber "13-001"  one block per property, property tags only
+
+  Style B (e.g. JPMDB, UBS, CSAIL):
+    <assets> assetNumber "9"       loan tags + one <property> per property
+
+Both are handled. Tag names are copied from the filings; capitalization in the
+SEC schema is not consistent (e.g. DefeasedStatusCode), so do not "fix" them.
 """
-import re
+import io
 
 import numpy as np
 import pandas as pd
 from lxml import etree
 
-from codes import PAYMENT_STATUS, PROPERTY_TYPE, DEFEASANCE, LIQUIDATION, WORKOUT, MODIFICATION, LOAN_STRUCTURE, PAYMENT_TYPE
-from config import RAW_XML, PROCESSED_DIR, TEND_LOAN_COUNT, TEND_ENDING_SCHEDULED_BALANCE
+from codes import (PAYMENT_STATUS, PROPERTY_TYPE, DEFEASANCE, LIQUIDATION, WORKOUT,
+                   MODIFICATION, LOAN_STRUCTURE, PAYMENT_TYPE)
 
 NS = "{http://www.sec.gov/edgar/document/absee/cmbs/assetdata}"
 
-DATE_COLS = [
-    "reportingPeriodEndDate", "originationDate", "maturityDate", "firstLoanPaymentDueDate",
-    "paidThroughDate", "p_mostRecentFinancialsStartDate", "p_mostRecentFinancialsEndDate",
-    "mostRecentSpecialServicerTransferDate", "mostRecentMasterServicerReturnDate",
-    "lastModificationDate", "postModificationMaturityDate", "p_mostRecentValuationDate",
-    "p_valuationSecuritizationDate",
-]
-NUM_COLS = [
-    "originalLoanAmount", "originalTermLoanNumber", "originalAmortizationTermNumber",
-    "originalInterestOnlyTermNumber", "reportPeriodInterestRatePercentage",
-    "reportPeriodEndActualBalanceAmount", "reportPeriodEndScheduledLoanBalanceAmount",
-    "reportPeriodBeginningScheduleLoanBalanceAmount", "totalScheduledPrincipalInterestDueAmount",
-    "scheduledPrincipalAmount", "NumberProperties", "NumberPropertiesSecuritization",
-    "p_mostRecentNetOperatingIncomeAmount", "p_mostRecentNetCashFlowAmount",
-    "p_mostRecentDebtServiceAmount", "p_mostRecentDebtServiceCoverageNetOperatingIncomePercentage",
-    "p_mostRecentDebtServiceCoverageNetCashFlowpercentage", "p_mostRecentPhysicalOccupancyPercentage",
-    "p_physicalOccupancySecuritizationPercentage", "p_netOperatingIncomeSecuritizationAmount",
-    "p_netCashFlowFlowSecuritizationAmount", "p_debtServiceCoverageNetOperatingIncomeSecuritizationPercentage",
-    "p_valuationSecuritizationAmount", "p_mostRecentValuationAmount",
-    "p_netRentableSquareFeetNumber", "p_unitsBedsRoomsNumber",
-]
+LOAN_DATES = ["reportingPeriodEndDate", "originationDate", "maturityDate", "firstLoanPaymentDueDate",
+              "paidThroughDate", "mostRecentSpecialServicerTransferDate", "mostRecentMasterServicerReturnDate",
+              "lastModificationDate", "postModificationMaturityDate"]
+LOAN_NUMS = ["originalLoanAmount", "originalTermLoanNumber", "originalAmortizationTermNumber",
+             "originalInterestOnlyTermNumber", "reportPeriodInterestRatePercentage",
+             "reportPeriodEndActualBalanceAmount", "reportPeriodEndScheduledLoanBalanceAmount",
+             "reportPeriodBeginningScheduleLoanBalanceAmount", "totalScheduledPrincipalInterestDueAmount",
+             "scheduledPrincipalAmount", "unscheduledPrincipalCollectedAmount", "NumberProperties",
+             "NumberPropertiesSecuritization"]
+LOAN_TEXT = ["assetNumber", "originatorName", "loanStructureCode", "paymentTypeCode", "paymentStatusLoanCode",
+             "liquidationPrepaymentCode", "modifiedIndicator", "modificationCode", "workoutStrategyCode"]
+PROP_DATES = ["mostRecentFinancialsStartDate", "mostRecentFinancialsEndDate", "mostRecentValuationDate"]
+PROP_NUMS = ["mostRecentNetOperatingIncomeAmount", "mostRecentNetCashFlowAmount", "mostRecentDebtServiceAmount",
+             "mostRecentPhysicalOccupancyPercentage", "physicalOccupancySecuritizationPercentage",
+             "netOperatingIncomeSecuritizationAmount", "netCashFlowFlowSecuritizationAmount",
+             "valuationSecuritizationAmount", "mostRecentValuationAmount",
+             "mostRecentDebtServiceCoverageNetOperatingIncomePercentage",
+             "debtServiceCoverageNetOperatingIncomeSecuritizationPercentage"]
+PROP_TEXT = ["propertyName", "propertyCity", "propertyState", "propertyTypeCode", "DefeasedStatusCode",
+             "propertyStatusCode"]
 
 
-def read_assets(path=RAW_XML) -> pd.DataFrame:
-    """One row per <assets> block. Property tags get a 'p_' prefix."""
-    root = etree.parse(str(path)).getroot()
-    rows = []
+def _source(path_or_bytes):
+    if isinstance(path_or_bytes, (bytes, bytearray)):
+        return io.BytesIO(path_or_bytes)
+    return str(path_or_bytes)
+
+
+def read_tape(path_or_bytes):
+    """Return (loan_rows, property_rows). Property rows carry the parent loan ID and
+    whether they sat inside the loan's own block ('inline') or in a sub-row ('subrow')."""
+    root = etree.parse(_source(path_or_bytes)).getroot()
+    loans, props = [], []
     for a in root.iter(NS + "assets"):
+        aid = (a.findtext(NS + "assetNumber") or "").strip()
+        is_sub = "-" in aid
+        parent = aid.split("-")[0]
         row = {}
         for child in a:
             tag = child.tag.replace(NS, "")
             if tag == "property":
-                for p in child:
-                    row["p_" + p.tag.replace(NS, "")] = p.text
+                p = {c.tag.replace(NS, ""): c.text for c in child}
+                p.update(loan_id=parent, prop_id=aid, source="subrow" if is_sub else "inline")
+                props.append(p)
             else:
                 row[tag] = child.text
-        rows.append(row)
-    df = pd.DataFrame(rows)
-    for c in DATE_COLS:
-        if c in df:
-            df[c] = pd.to_datetime(df[c], format="%m-%d-%Y", errors="coerce")
-    for c in NUM_COLS:
-        if c in df:
-            df[c] = pd.to_numeric(df[c], errors="coerce")
-    return df
+        if not is_sub:
+            loans.append(row)
 
-
-def split_loans_properties(df: pd.DataFrame):
-    """Loan rows have IDs like '7' or '6A'; property sub-rows look like '13-001'."""
-    is_prop_row = df["assetNumber"].str.contains("-", regex=False)
-    loans = df[~is_prop_row].copy()
-    props = df[is_prop_row].copy()
-    props["parent_loan"] = props["assetNumber"].str.split("-").str[0]
-    return loans, props
-
-
-def months_between(start, end):
-    return (end.dt.year - start.dt.year) * 12 + (end.dt.month - start.dt.month)
+    L = pd.DataFrame(loans).reindex(columns=sorted(set(LOAN_DATES + LOAN_NUMS + LOAN_TEXT) | set(pd.DataFrame(loans).columns)))
+    for c in LOAN_DATES:
+        L[c] = pd.to_datetime(L[c], format="%m-%d-%Y", errors="coerce")
+    for c in LOAN_NUMS:
+        L[c] = pd.to_numeric(L[c], errors="coerce")
+    P = pd.DataFrame(props)
+    P = P.reindex(columns=sorted(set(PROP_DATES + PROP_NUMS + PROP_TEXT + ["loan_id", "prop_id", "source"]) | set(P.columns)))
+    for c in PROP_DATES:
+        P[c] = pd.to_datetime(P[c], format="%m-%d-%Y", errors="coerce")
+    for c in PROP_NUMS:
+        P[c] = pd.to_numeric(P[c], errors="coerce")
+    # Annualize each property's income and debt service over its own statement period
+    months = ((P["mostRecentFinancialsEndDate"] - P["mostRecentFinancialsStartDate"]).dt.days / 30.4375).round()
+    P["fin_months"] = months.where(months > 0)
+    for src, dst in [("mostRecentNetOperatingIncomeAmount", "noi_annual"),
+                     ("mostRecentNetCashFlowAmount", "ncf_annual"),
+                     ("mostRecentDebtServiceAmount", "ds_annual")]:
+        P[dst] = P[src] * 12 / P["fin_months"]
+    return L, P
 
 
 FIXES = {"Bwi": "BWI", "Linq": "LINQ", "Mhp": "MHP", "Aaa": "AAA", "Dentalworks": "DentalWorks",
-         "Lowes": "Lowe's", " - Oxnard, Ca": ", Oxnard CA", " - Las Vegas": ", Las Vegas", "Hq": "HQ", " At ": " at "}
+         "Lowes": "Lowe's", " - Oxnard, Ca": ", Oxnard CA", " - Las Vegas": ", Las Vegas", "Hq": "HQ",
+         " At ": " at ", " Of ": " of ", " And ": " and ", "Llc": "LLC", "U-Haul": "U-Haul"}
 
 
 def display_name(name):
@@ -97,148 +108,203 @@ def display_name(name):
     return out
 
 
-def clean_loans(loans: pd.DataFrame, props: pd.DataFrame) -> pd.DataFrame:
-    """Return the loan table used by the refi screen. Keeps every reported note row."""
-    out = pd.DataFrame({
-        "loan_id": loans["assetNumber"],
-        "property_name": loans["p_propertyName"].map(display_name),
-        "property_type_code": loans.get("p_propertyTypeCode"),
-        "city": loans.get("p_propertyCity"),
-        "state": loans.get("p_propertyState"),
-        "loan_structure": loans["loanStructureCode"],
-        "num_properties": loans["NumberProperties"],
-        "originator": loans["originatorName"],
-        "origination_date": loans["originationDate"],
-        "maturity_date": loans["maturityDate"],
-        "original_term_months": loans["originalTermLoanNumber"],
-        "amort_term_months": loans["originalAmortizationTermNumber"],
-        "io_term_months": loans["originalInterestOnlyTermNumber"],
-        "payment_type_code": loans["paymentTypeCode"],
-        "first_payment_date": loans["firstLoanPaymentDueDate"],
-        "original_balance": loans["originalLoanAmount"],
-        "current_balance": loans["reportPeriodEndActualBalanceAmount"],
-        "scheduled_balance": loans["reportPeriodEndScheduledLoanBalanceAmount"],
-        "rate": loans["reportPeriodInterestRatePercentage"],
-        "monthly_pi_due": loans["totalScheduledPrincipalInterestDueAmount"],
-        "paid_through": loans["paidThroughDate"],
-        "payment_status_code": loans["paymentStatusLoanCode"],
-        "defeased_code": loans.get("p_DefeasedStatusCode"),
-        "liquidation_code": loans.get("liquidationPrepaymentCode"),
-        "modified": loans["modifiedIndicator"].eq("true"),
-        "modification_code": loans.get("modificationCode"),
-        "post_mod_maturity": loans.get("postModificationMaturityDate"),
-        "ss_transfer_date": loans.get("mostRecentSpecialServicerTransferDate"),
-        "ss_return_date": loans.get("mostRecentMasterServicerReturnDate"),
-        "workout_code": loans.get("workoutStrategyCode"),
-        "fin_start": loans["p_mostRecentFinancialsStartDate"],
-        "fin_end": loans["p_mostRecentFinancialsEndDate"],
-        "noi_period": loans["p_mostRecentNetOperatingIncomeAmount"],
-        "ncf_period": loans["p_mostRecentNetCashFlowAmount"],
-        "ds_period": loans["p_mostRecentDebtServiceAmount"],
-        "dscr_noi_reported": loans["p_mostRecentDebtServiceCoverageNetOperatingIncomePercentage"],
-        "dscr_ncf_reported": loans["p_mostRecentDebtServiceCoverageNetCashFlowpercentage"],
-        "occupancy": loans["p_mostRecentPhysicalOccupancyPercentage"],
-        "occupancy_at_issuance": loans["p_physicalOccupancySecuritizationPercentage"],
-        "uw_noi": loans["p_netOperatingIncomeSecuritizationAmount"],
-        "uw_ncf": loans["p_netCashFlowFlowSecuritizationAmount"],
-        "uw_dscr_noi": loans["p_debtServiceCoverageNetOperatingIncomeSecuritizationPercentage"],
-        "value_at_issuance": loans["p_valuationSecuritizationAmount"],
-        "latest_appraisal": loans.get("p_mostRecentValuationAmount"),
-        "latest_appraisal_date": loans.get("p_mostRecentValuationDate"),
-        "reporting_date": loans["reportingPeriodEndDate"],
-    }).reset_index(drop=True)
+def _mode(s):
+    s = s.dropna()
+    return s.mode().iloc[0] if len(s) else np.nan
 
-    # Portfolio loans: the parent row may lack a property type. Use the most common
-    # type among its property sub-rows.
-    for i, r in out.iterrows():
-        if pd.isna(r["property_type_code"]):
-            kids = props.loc[props["parent_loan"] == r["loan_id"], "p_propertyTypeCode"].dropna()
-            if len(kids):
-                out.at[i, "property_type_code"] = kids.mode().iloc[0]
-                out.at[i, "state"] = "Various"
 
-    out["property_type"] = out["property_type_code"].map(PROPERTY_TYPE).fillna(out["property_type_code"])
-    out["payment_status"] = out["payment_status_code"].map(PAYMENT_STATUS)
-    out["defeasance"] = out["defeased_code"].map(DEFEASANCE)
-    out["liquidation"] = out["liquidation_code"].map(LIQUIDATION)
-    out["workout"] = out["workout_code"].map(WORKOUT)
-    out["modification"] = out["modification_code"].map(MODIFICATION)
-    out["structure"] = out["loan_structure"].map(LOAN_STRUCTURE)
-    out["payment_type"] = out["payment_type_code"].map(PAYMENT_TYPE)
+def summarize_properties(P: pd.DataFrame) -> pd.DataFrame:
+    """One row of collateral data per loan. Uses the loan's own roll-up property when it
+    has one with income; otherwise aggregates its individual properties."""
+    out = []
+    for loan_id, g in P.groupby("loan_id", sort=False):
+        inline = g[g["source"] == "inline"]
+        sub = g[g["source"] == "subrow"]
+        has_inc = lambda d: d["mostRecentNetOperatingIncomeAmount"].notna().any()
+        if len(inline) == 1 and (has_inc(inline) or sub.empty):
+            use, rollup = inline, True
+        elif len(inline) > 1:
+            use, rollup = inline, False
+        elif len(sub):
+            use, rollup = sub, False
+        else:
+            use, rollup = inline, True
+        head = inline.iloc[0] if len(inline) else g.iloc[0]
+        n = len(use)
+        name = head["propertyName"]
+        if not rollup and n > 1 and isinstance(name, str) and name.lower() != "defeased":
+            name = f"{display_name(name)} + {n - 1} more"
+        # Type and state: a roll-up row may leave them blank, so look at every property
+        pool = use if use["propertyTypeCode"].notna().any() else g
+        states = pool["propertyState"].dropna().unique()
+        weights = pool["valuationSecuritizationAmount"].fillna(0) + 1
+        ptype = (pool.assign(w=weights).groupby("propertyTypeCode")["w"].sum().idxmax()
+                 if pool["propertyTypeCode"].notna().any() else np.nan)
+        defe = use["DefeasedStatusCode"].dropna()
+        if len(defe) and (defe == "F").all():
+            dcode = "F"
+        elif (defe == "F").any():
+            dcode = "P"
+        else:
+            dcode = _mode(defe) if len(defe) else np.nan
+        # Properties defeased (3) or released (4) no longer back the loan
+        live = use[~use["propertyStatusCode"].astype(str).isin(["3", "4"])] if n > 1 else use
+        with_inc = live[live["noi_annual"].notna()]
+        sumna = lambda c: use[c].sum(min_count=1)
+        out.append({
+            "loan_id": loan_id,
+            "property_name": display_name(name),
+            "property_type_code": ptype,
+            "city": head["propertyCity"] if len(g) == 1 else "Various",
+            "state": states[0] if len(states) == 1 else ("Various" if len(states) else head["propertyState"]),
+            "num_properties_reported": max(len(live), 1),
+            "props_with_financials": len(with_inc),
+            "defeased_code": dcode,
+            "fin_start": _mode(use["mostRecentFinancialsStartDate"]),
+            "fin_end": use["mostRecentFinancialsEndDate"].max(),
+            "fin_months": _mode(use["fin_months"]),
+            "noi_period": with_inc["mostRecentNetOperatingIncomeAmount"].sum() if len(with_inc) else np.nan,
+            "noi_annual": with_inc["noi_annual"].sum() if len(with_inc) else np.nan,
+            "ncf_annual": with_inc["ncf_annual"].sum(min_count=1) if len(with_inc) else np.nan,
+            "ds_annual": with_inc["ds_annual"].sum(min_count=1) if len(with_inc) else np.nan,
+            "occupancy": use["mostRecentPhysicalOccupancyPercentage"].mean(),
+            "occupancy_at_issuance": use["physicalOccupancySecuritizationPercentage"].mean(),
+            "uw_noi": sumna("netOperatingIncomeSecuritizationAmount"),
+            "uw_ncf": sumna("netCashFlowFlowSecuritizationAmount"),
+            "value_at_issuance": sumna("valuationSecuritizationAmount"),
+            "latest_appraisal": sumna("mostRecentValuationAmount"),
+            "latest_appraisal_date": use["mostRecentValuationDate"].max(),
+            "dscr_noi_reported": head["mostRecentDebtServiceCoverageNetOperatingIncomePercentage"] if rollup else np.nan,
+        })
+    return pd.DataFrame(out)
 
-    out["active"] = out["current_balance"].fillna(0) > 0
-    out["is_defeased"] = out["defeased_code"].eq("F") | out["property_name"].str.lower().eq("defeased")
-    # Specially serviced now = transferred and not yet returned to the master servicer
-    out["in_special_servicing"] = out["ss_transfer_date"].notna() & (
-        out["ss_return_date"].isna() | (out["ss_return_date"] < out["ss_transfer_date"])
-    )
-    out["original_maturity"] = [
+
+def clean_loans(L: pd.DataFrame, P: pd.DataFrame) -> pd.DataFrame:
+    loans = pd.DataFrame({
+        "loan_id": L["assetNumber"].str.strip(),
+        "loan_structure": L["loanStructureCode"],
+        "num_properties": L["NumberProperties"],
+        "originator": L["originatorName"],
+        "origination_date": L["originationDate"],
+        "maturity_date": L["maturityDate"],
+        "original_term_months": L["originalTermLoanNumber"],
+        "amort_term_months": L["originalAmortizationTermNumber"],
+        "io_term_months": L["originalInterestOnlyTermNumber"],
+        "payment_type_code": L["paymentTypeCode"],
+        "first_payment_date": L["firstLoanPaymentDueDate"],
+        "original_balance": L["originalLoanAmount"],
+        "current_balance": L["reportPeriodEndActualBalanceAmount"],
+        "scheduled_balance": L["reportPeriodEndScheduledLoanBalanceAmount"],
+        "beginning_scheduled_balance": L["reportPeriodBeginningScheduleLoanBalanceAmount"],
+        "scheduled_principal": L["scheduledPrincipalAmount"],
+        "unscheduled_principal": L["unscheduledPrincipalCollectedAmount"],
+        "rate": L["reportPeriodInterestRatePercentage"],
+        "monthly_pi_due": L["totalScheduledPrincipalInterestDueAmount"],
+        "paid_through": L["paidThroughDate"],
+        "payment_status_code": L["paymentStatusLoanCode"].str.strip(),
+        "liquidation_code": L["liquidationPrepaymentCode"],
+        "modified": L["modifiedIndicator"].astype(str).str.lower().eq("true"),
+        "modification_code": L["modificationCode"],
+        "post_mod_maturity": L["postModificationMaturityDate"],
+        "ss_transfer_date": L["mostRecentSpecialServicerTransferDate"],
+        "ss_return_date": L["mostRecentMasterServicerReturnDate"],
+        "workout_code": L["workoutStrategyCode"],
+        "reporting_date": L["reportingPeriodEndDate"],
+    })
+    df = loans.merge(summarize_properties(P), on="loan_id", how="left")
+
+    df["property_type"] = df["property_type_code"].map(PROPERTY_TYPE).fillna(df["property_type_code"])
+    df["payment_status"] = df["payment_status_code"].map(PAYMENT_STATUS)
+    df["defeasance"] = df["defeased_code"].map(DEFEASANCE)
+    df["liquidation"] = df["liquidation_code"].map(LIQUIDATION)
+    df["workout"] = df["workout_code"].map(WORKOUT)
+    df["modification"] = df["modification_code"].map(MODIFICATION)
+    df["structure"] = df["loan_structure"].map(LOAN_STRUCTURE)
+    df["payment_type"] = df["payment_type_code"].map(PAYMENT_TYPE)
+
+    df["active"] = df["current_balance"].fillna(0) > 0
+    # Some servicers leave payment status blank for current loans (e.g. CSAIL)
+    df["payment_status_blank"] = df["active"] & df["payment_status_code"].isna()
+    df.loc[df["payment_status_blank"], "payment_status_code"] = "0"
+    df["payment_status"] = df["payment_status_code"].map(PAYMENT_STATUS)
+    df["is_defeased"] = df["defeased_code"].eq("F") | df["property_name"].astype(str).str.lower().eq("defeased")
+    df["in_special_servicing"] = df["ss_transfer_date"].notna() & (
+        df["ss_return_date"].isna() | (df["ss_return_date"] < df["ss_transfer_date"]))
+    df["original_maturity"] = [
         (fp + pd.DateOffset(months=int(t) - 1)) if pd.notna(fp) and pd.notna(t) else pd.NaT
-        for fp, t in zip(out["first_payment_date"], out["original_term_months"])
-    ]
-    out["maturity_extended"] = out["maturity_date"] > out["original_maturity"] + pd.Timedelta(days=31)
-    # Length of the most recent financial period, e.g. 6 for a 1/1 to 6/30 statement
-    out["fin_months"] = ((out["fin_end"] - out["fin_start"]).dt.days / 30.4375).round()
-    return out
+        for fp, t in zip(df["first_payment_date"], df["original_term_months"])]
+    df["maturity_extended"] = df["maturity_date"] > df["original_maturity"] + pd.Timedelta(days=31)
+    return df
 
 
 def combine_split_notes(loans: pd.DataFrame) -> pd.DataFrame:
     """Notes like '6' and '6A' are pieces of the same mortgage loan held in this trust.
     Sum their balances and payments into one loan row for underwriting."""
     df = loans.copy()
-    df["parent_id"] = df["loan_id"].str.extract(r"^(\d+)")[0]
-    sum_cols = ["original_balance", "current_balance", "scheduled_balance", "monthly_pi_due"]
+    df["parent_id"] = df["loan_id"].str.extract(r"^(\d+)")[0].fillna(df["loan_id"])
+    sum_cols = ["original_balance", "current_balance", "scheduled_balance", "monthly_pi_due",
+                "beginning_scheduled_balance", "scheduled_principal", "unscheduled_principal"]
     agg = {c: "first" for c in df.columns if c not in sum_cols + ["loan_id", "parent_id"]}
     agg.update({c: "sum" for c in sum_cols})
     agg["loan_id"] = lambda s: " + ".join(s)
-    combined = df.groupby("parent_id", sort=False).agg(agg).reset_index(drop=True)
-    return combined
+    agg["active"] = "max"
+    return df.groupby("parent_id", sort=False).agg(agg).reset_index(drop=True)
 
 
 def estimate_trust_share(loans: pd.DataFrame) -> pd.DataFrame:
-    """For pari passu loans the reported NOI and debt service cover the WHOLE loan,
-    but the balance is only the trust's note. Estimate the trust's share as
-    (trust's scheduled P&I over the financial period) / (reported whole-loan debt service).
-    Whole loans should come out close to 1.0; small differences are day-count noise."""
+    """Pari passu loans report NOI and debt service for the WHOLE loan while the balance
+    is only the trust's note. Trust share = trust's annual scheduled P&I / reported
+    whole-loan annual debt service. Whole loans come out close to 1.0."""
     df = loans.copy()
-    trust_ds = df["monthly_pi_due"] * df["fin_months"]
-    ratio = df["ds_period"] / trust_ds
+    ratio = df["ds_annual"] / (df["monthly_pi_due"] * 12)
     share = (1 / ratio).where(ratio.notna() & (ratio > 0))
-    share = share.where((share - 1).abs() > 0.05, 1.0)  # within 5% of 1: treat as whole loan
-    share = share.clip(upper=1.0)
+    share = share.where((share - 1).abs() > 0.05, 1.0).clip(upper=1.0)
     df["trust_share"] = share
     df["whole_loan_balance_est"] = df["current_balance"] / df["trust_share"]
     return df
 
 
-def reconcile(loans: pd.DataFrame) -> dict:
-    active = loans[loans["active"]]
+def reconcile(loans: pd.DataFrame, trustee: dict | None = None) -> dict:
+    """Checks that need nothing but the tape, plus a 10-D comparison when provided."""
+    a = loans[loans["active"]]
+    roll = (a["beginning_scheduled_balance"] - a["scheduled_principal"].fillna(0)
+            - a["unscheduled_principal"].fillna(0) - a["scheduled_balance"])
     res = {
-        "tape_active_note_rows": int(len(active)),
-        "tape_actual_balance": float(active["current_balance"].sum()),
-        "tape_scheduled_balance": float(active["scheduled_balance"].sum()),
-        "trustee_10d_loan_count": TEND_LOAN_COUNT,
-        "trustee_10d_scheduled_balance": TEND_ENDING_SCHEDULED_BALANCE,
+        "loan_blocks": int(len(loans)),
+        "active_notes": int(len(a)),
+        "paid_off_or_liquidated": int((~loans["active"]).sum()),
+        "actual_balance": float(a["current_balance"].sum()),
+        "scheduled_balance": float(a["scheduled_balance"].sum()),
+        "balance_roll_breaks": int((roll.abs() > 1).sum()),
+        "defeased_loans": int(a["is_defeased"].sum()),
+        "defeased_balance": float(a.loc[a["is_defeased"], "current_balance"].sum()),
+        "reporting_date": a["reporting_date"].max(),
     }
-    res["count_matches"] = res["tape_active_note_rows"] == TEND_LOAN_COUNT
-    res["scheduled_balance_diff"] = round(res["tape_scheduled_balance"] - TEND_ENDING_SCHEDULED_BALANCE, 2)
-    res["actual_minus_scheduled"] = round(res["tape_actual_balance"] - res["tape_scheduled_balance"], 2)
+    if trustee:
+        res["trustee_loan_count"] = trustee["loan_count"]
+        res["trustee_scheduled_balance"] = trustee["ending_scheduled_balance"]
+        res["count_matches"] = res["active_notes"] == trustee["loan_count"]
+        res["balance_diff_vs_trustee"] = round(res["scheduled_balance"] - trustee["ending_scheduled_balance"], 2)
     return res
 
 
-def build(path=RAW_XML):
-    raw = read_assets(path)
-    loans_raw, props = split_loans_properties(raw)
-    loans = clean_loans(loans_raw, props)
-    recon = reconcile(loans)
-    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-    loans.to_csv(PROCESSED_DIR / "loans_all_notes.csv", index=False)
-    props.to_csv(PROCESSED_DIR / "property_rows.csv", index=False)
-    return loans, props, recon
+def build_loan_table(path_or_bytes, trustee: dict | None = None):
+    L, P = read_tape(path_or_bytes)
+    notes = clean_loans(L, P)
+    recon = reconcile(notes, trustee)
+    loans = estimate_trust_share(combine_split_notes(notes))
+    act = loans[loans["active"]]
+    recon["loans_after_combining_notes"] = int(len(act))
+    recon["split_notes_combined"] = int(len(notes[notes["active"]]) - len(act))
+    recon["missing_income"] = int((act["noi_annual"].isna() & ~act["is_defeased"]).sum())
+    return loans, notes, P, recon
 
 
 if __name__ == "__main__":
-    loans, props, recon = build()
-    print(f"<assets> blocks: {len(loans) + len(props)} | loan/note rows: {len(loans)} | property sub-rows: {len(props)}")
-    for k, v in recon.items():
-        print(f"  {k}: {v:,.2f}" if isinstance(v, float) else f"  {k}: {v}")
+    import sys
+    from deals import DEALS
+    for d in DEALS.values():
+        loans, notes, P, r = build_loan_table(d["path"], d.get("trustee"))
+        print(f"{d['name']:<40} notes {r['active_notes']:>3}  ${r['scheduled_balance'] / 1e6:,.1f}M  "
+              f"roll breaks {r['balance_roll_breaks']}  missing NOI {r['missing_income']}  "
+              f"defeased {r['defeased_loans']}" + (f"  vs 10-D diff {r['balance_diff_vs_trustee']}" if d.get('trustee') else ""))

@@ -1,6 +1,8 @@
-# CMBS Refinance-Risk Screen: BANK 2017-BNK9
+# CMBS Refinance-Risk Screen
 
-**Question:** In this CMBS deal, which loans mature in the next 24 months, and which of them cannot refinance at today's rates and lending standards? How big is the refinance gap?
+**Question:** In a CMBS deal, which loans mature in the next 24 months, and which of them cannot refinance at today's rates and lending standards? How big is the refinance gap?
+
+The screen works on **any public conduit CMBS deal**: pick one of six bundled 2017 to 2018 deals, search any trust on EDGAR and pull its latest loan tape live, or upload an Exhibit 102 file. The deep dive and credit note use BANK 2017-BNK9.
 
 **Live app:** [cmbs-refi-screen-szaman.streamlit.app](https://cmbs-refi-screen-szaman.streamlit.app/) | **Credit note:** [output/credit_note_BANK2017-BNK9.pdf](output/credit_note_BANK2017-BNK9.pdf)
 
@@ -12,7 +14,20 @@
 - 2 failures (Park Square and BWI Airport Marriott, $102.4M) are already REO in special servicing. The other 6 ($120.1M) are paying today but cannot refinance at par.
 - Stress case (+100 bp rates, -10% NOI, +50 bp cap rates): **12 loans and $340.7M fail**, total gap $133.5M.
 
-## Data
+## Six deals, same assumptions (November 2026 tapes)
+
+| Deal | Active loans | Maturing in 24 months | Fail loans | Fail balance | Fail % of maturing | Refi gap |
+|---|---|---|---|---|---|---|
+| CSAIL 2017-CX10 | 27 | $456M | 10 | $335M | 74% | $134M |
+| Citigroup Commercial Mortgage Trust 2017-P8 | 51 | $786M | 16 | $504M | 64% | $223M |
+| BANK 2017-BNK9 | 39 | $579M | 8 | $222M | 38% | $90M |
+| Wells Fargo Commercial Mortgage Trust 2017-C42 | 31 | $579M | 8 | $185M | 32% | $104M |
+| UBS Commercial Mortgage Trust 2018-C8 | 59 | $719M | 17 | $226M | 31% | $99M |
+| JPMDB Commercial Mortgage Securities Trust 2017-C7 | 30 | $620M | 7 | $180M | 29% | $57M |
+
+Office-heavy deals (CSAIL 2017-CX10, Citi 2017-P8) show the largest share of maturing balance that cannot refinance. Refi gap includes Fail and Marginal loans. Same loan appearing in two deals (e.g. General Motors Building, Lakeside Shopping Center) gets the same debt yield in each, a useful consistency check on the pari passu logic.
+
+## Data (BANK 2017-BNK9 deep dive)
 
 | Item | Value |
 |---|---|
@@ -67,7 +82,10 @@ Capitalization in the SEC schema is inconsistent (`DefeasedStatusCode`, `...NetC
 | Defeased loans (6 loans, $65.4M) | Excluded: collateral is Treasuries. |
 | Pari passu loans (Park Square, Warwick Mall, Bass Pro portfolio, Colorado Center) | NOI and debt service in the tape cover the whole loan; the balance is only the trust's note. Trust share = trust note's scheduled P&I over the period / reported whole-loan debt service. The whole loan is sized and the trust's pro rata share compared with its note. |
 | Split notes in the trust (6 and 6A) | Combined into one loan. |
-| Portfolio loans | Parent row used for financials; property type taken from the most common type among its properties. |
+| Portfolio loans | Issuers use two layouts: a roll-up row plus property sub-rows (BANK, Wells Fargo, Citi), or several `<property>` blocks inside one loan (JPMDB, UBS, CSAIL). Both are read. Defeased or released properties are dropped; if only some remaining properties report income, the loan shows as "Partial data" rather than a false Fail. |
+| Blank payment status | Some servicers leave it empty for current loans (CSAIL); treated as current. |
+| Matured, unpaid loans | Loans past maturity and still outstanding are kept in the window and flagged. |
+| Negative NOI | Supports no new debt (max loan floored at zero). |
 | Modified or extended loans | Reported current maturity used. Duane Morris Plaza was extended from Nov 2027 to Nov 2029, so it is outside the window. |
 
 ### Assumptions (illustrative, December 2026, all editable in the app)
@@ -90,28 +108,35 @@ Capitalization in the SEC schema is inconsistent (`DefeasedStatusCode`, `...NetC
 - Pro rata allocation ignores seniority between notes of a split loan.
 - Value comes from an assumed cap rate, not an appraisal; LTV binds most often, so results are most sensitive to cap rates.
 - The balance projection uses 30/360 interest; loans accrue Actual/360, so true balances differ slightly.
-- A screen to prioritize review, not a credit decision. Built from public SEC filings.
+- Servicers fill some fields differently; review the data checks panel when loading a new deal.
+- A screen to prioritize review, not a credit decision. Independent analysis of public SEC filings.
 
 ## Run it
 
 ```bash
 pip install -r requirements.txt
-export SEC_USER_AGENT="Your Name your.email@example.com"   # EDGAR requires a contact
-python src/fetch.py          # optional: re-download Exhibit 102 and DGS10 (raw files are already in data/)
-python src/build.py          # parse, reconcile, run base and stress screens -> output/
-python src/credit_note.py    # one-page PDF
-python src/hand_check.py     # Excel workbook recomputing 5 loans with live formulas
+export SEC_USER_AGENT="Your Name your.email@example.com"   # EDGAR requires a contact for automated requests
+python src/build.py                # BANK 2017-BNK9: parse, reconcile, base and stress screens -> output/
+python src/build.py ubs2018c8      # any bundled deal (slugs in src/deals.py)
+python src/build.py compare        # all bundled deals side by side
+python src/edgar.py "Benchmark 2018-B3"   # find any trust on EDGAR and download its latest Exhibit 102
+python src/credit_note.py          # one-page PDF (BANK 2017-BNK9)
+python src/hand_check.py           # Excel workbook recomputing 5 loans with live formulas
 streamlit run app/streamlit_app.py
 ```
 
-To screen a different deal, change `CIK` and `ACCESSION` in `src/config.py`, update the 10-D reconciliation numbers, and rerun.
+**Live EDGAR search in the deployed app** needs the same contact string as a Streamlit secret: in Streamlit Community Cloud, open the app's Settings, then Secrets, and add `SEC_USER_AGENT = "Your Name your.email@example.com"`. Bundled deals and uploads work without it.
+
+To add a bundled deal, save its Exhibit 102 to `data/raw/deals/` and add one entry to `src/deals.py`.
 
 ## Repository layout
 
 ```
-src/config.py        deal, filing and paths
-src/fetch.py         EDGAR + FRED download (User-Agent, rate limited)
-src/parse.py         Exhibit 102 XML -> clean loan table, reconciliation, pari passu share
+src/config.py        paths and defaults
+src/deals.py         bundled deals (CIK, filing, local tape, optional 10-D totals)
+src/edgar.py         search any CMBS trust on EDGAR, find its latest ABS-EE and Exhibit 102
+src/fetch.py         FRED DGS10 and single-filing download
+src/parse.py         any Exhibit 102 XML -> clean loan table, data checks, pari passu share
 src/codes.py         Schedule AL / CREFC code lists
 src/refi.py          balance at maturity, three sizing tests, gap, flags, stress
 src/build.py         runs the pipeline and writes output/

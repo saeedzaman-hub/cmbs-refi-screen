@@ -24,8 +24,8 @@ TY = None
 
 def main():
     global TY
-    TY = json.loads((OUTPUT_DIR / "summary.json").read_text())["treasury_10y"]
-    res = pd.read_csv(OUTPUT_DIR / "refi_results_base.csv",
+    TY = json.loads((OUTPUT_DIR / "summary_bank2017bnk9.json").read_text())["treasury_10y"]
+    res = pd.read_csv(OUTPUT_DIR / "refi_results_base_bank2017bnk9.csv",
                       parse_dates=["maturity_date", "paid_through", "first_payment_date"])
     res = res.set_index("loan_id").loc[LOANS].reset_index()
 

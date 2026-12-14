@@ -20,8 +20,8 @@ def m(x, d=1):
 
 
 def build_pdf(path=OUTPUT_DIR / "credit_note_BANK2017-BNK9.pdf"):
-    s = json.loads((OUTPUT_DIR / "summary.json").read_text())
-    base = pd.read_csv(OUTPUT_DIR / "refi_results_base.csv", parse_dates=["maturity_date"])
+    s = json.loads((OUTPUT_DIR / "summary_bank2017bnk9.json").read_text())
+    base = pd.read_csv(OUTPUT_DIR / "refi_results_base_bank2017bnk9.csv", parse_dates=["maturity_date"])
     b, st = s["base"], s["stress"]
     w = base[base["in_window"] & ~base["is_defeased"]]
     fails = w[w["result"] == "Fail"]
