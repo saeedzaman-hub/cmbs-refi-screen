@@ -12,7 +12,7 @@ import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from build import compare_deals, load_screen_input  # noqa: E402
+from pipeline import compare_deals, load_screen_input  # noqa: E402
 from deals import DEALS  # noqa: E402
 from fetch import latest_dgs10  # noqa: E402
 from refi import DEFAULT_ASSUMPTIONS, STRESS, TYPE_LABELS, run_screen, summarize  # noqa: E402

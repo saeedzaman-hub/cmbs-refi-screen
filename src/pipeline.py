@@ -7,7 +7,7 @@ import pandas as pd
 from config import PROCESSED_DIR, OUTPUT_DIR
 from deals import DEALS
 from fetch import latest_dgs10
-from parse import build_loan_table
+from tape_parser import build_loan_table
 from refi import DEFAULT_ASSUMPTIONS, STRESS, prepare, run_screen, summarize
 
 DEFAULT_DEAL = "bank2017bnk9"

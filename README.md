@@ -116,9 +116,9 @@ Capitalization in the SEC schema is inconsistent (`DefeasedStatusCode`, `...NetC
 ```bash
 pip install -r requirements.txt
 export SEC_USER_AGENT="Your Name your.email@example.com"   # EDGAR requires a contact for automated requests
-python src/build.py                # BANK 2017-BNK9: parse, reconcile, base and stress screens -> output/
-python src/build.py ubs2018c8      # any bundled deal (slugs in src/deals.py)
-python src/build.py compare        # all bundled deals side by side
+python src/pipeline.py                # BANK 2017-BNK9: parse, reconcile, base and stress screens -> output/
+python src/pipeline.py ubs2018c8      # any bundled deal (slugs in src/deals.py)
+python src/pipeline.py compare        # all bundled deals side by side
 python src/edgar.py "Benchmark 2018-B3"   # find any trust on EDGAR and download its latest Exhibit 102
 python src/credit_note.py          # one-page PDF (BANK 2017-BNK9)
 python src/hand_check.py           # Excel workbook recomputing 5 loans with live formulas
@@ -136,10 +136,10 @@ src/config.py        paths and defaults
 src/deals.py         bundled deals (CIK, filing, local tape, optional 10-D totals)
 src/edgar.py         search any CMBS trust on EDGAR, find its latest ABS-EE and Exhibit 102
 src/fetch.py         FRED DGS10 and single-filing download
-src/parse.py         any Exhibit 102 XML -> clean loan table, data checks, pari passu share
+src/tape_parser.py         any Exhibit 102 XML -> clean loan table, data checks, pari passu share
 src/codes.py         Schedule AL / CREFC code lists
 src/refi.py          balance at maturity, three sizing tests, gap, flags, stress
-src/build.py         runs the pipeline and writes output/
+src/pipeline.py         runs the pipeline and writes output/
 src/credit_note.py   one-page PDF
 src/hand_check.py    Excel check of 5 loans
 app/streamlit_app.py interactive screen

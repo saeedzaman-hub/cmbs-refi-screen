@@ -13,6 +13,8 @@ CMBS deal, but issuers lay out portfolio loans in two ways:
 Both are handled. Tag names are copied from the filings; capitalization in the
 SEC schema is not consistent (e.g. DefeasedStatusCode), so do not "fix" them.
 """
+from __future__ import annotations
+
 import io
 
 import numpy as np

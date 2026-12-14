@@ -4,6 +4,8 @@ EDGAR asks automated clients to identify themselves and to stay under 10 request
 per second. Set SEC_USER_AGENT="Your Name your.email@example.com" (environment
 variable, or Streamlit secret of the same name).
 """
+from __future__ import annotations
+
 import os
 import time
 import urllib.parse
