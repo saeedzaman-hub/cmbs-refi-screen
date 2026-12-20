@@ -34,10 +34,12 @@ LOAN_NUMS = ["originalLoanAmount", "originalTermLoanNumber", "originalAmortizati
              "reportPeriodEndActualBalanceAmount", "reportPeriodEndScheduledLoanBalanceAmount",
              "reportPeriodBeginningScheduleLoanBalanceAmount", "totalScheduledPrincipalInterestDueAmount",
              "scheduledPrincipalAmount", "unscheduledPrincipalCollectedAmount", "NumberProperties",
-             "NumberPropertiesSecuritization"]
+             "NumberPropertiesSecuritization", "totalPrincipalInterestAdvancedOutstandingAmount",
+             "totalTaxesInsuranceAdvancesOutstandingAmount", "otherExpensesAdvancedOutstandingAmount"]
 LOAN_TEXT = ["assetNumber", "originatorName", "loanStructureCode", "paymentTypeCode", "paymentStatusLoanCode",
              "liquidationPrepaymentCode", "modifiedIndicator", "modificationCode", "workoutStrategyCode"]
-PROP_DATES = ["mostRecentFinancialsStartDate", "mostRecentFinancialsEndDate", "mostRecentValuationDate"]
+PROP_DATES = ["mostRecentFinancialsStartDate", "mostRecentFinancialsEndDate", "mostRecentValuationDate",
+              "leaseExpirationLargestTenantDate"]
 PROP_NUMS = ["mostRecentNetOperatingIncomeAmount", "mostRecentNetCashFlowAmount", "mostRecentDebtServiceAmount",
              "mostRecentPhysicalOccupancyPercentage", "physicalOccupancySecuritizationPercentage",
              "netOperatingIncomeSecuritizationAmount", "netCashFlowFlowSecuritizationAmount",
@@ -45,7 +47,7 @@ PROP_NUMS = ["mostRecentNetOperatingIncomeAmount", "mostRecentNetCashFlowAmount"
              "mostRecentDebtServiceCoverageNetOperatingIncomePercentage",
              "debtServiceCoverageNetOperatingIncomeSecuritizationPercentage"]
 PROP_TEXT = ["propertyName", "propertyCity", "propertyState", "propertyTypeCode", "DefeasedStatusCode",
-             "propertyStatusCode"]
+             "propertyStatusCode", "largestTenant"]
 
 
 def _source(path_or_bytes):
@@ -176,6 +178,9 @@ def summarize_properties(P: pd.DataFrame) -> pd.DataFrame:
             "value_at_issuance": sumna("valuationSecuritizationAmount"),
             "latest_appraisal": sumna("mostRecentValuationAmount"),
             "latest_appraisal_date": use["mostRecentValuationDate"].max(),
+            # Largest tenant only means something for a single property
+            "largest_tenant": head["largestTenant"] if len(use) == 1 else np.nan,
+            "largest_tenant_lease_exp": use["leaseExpirationLargestTenantDate"].iloc[0] if len(use) == 1 else pd.NaT,
             "dscr_noi_reported": head["mostRecentDebtServiceCoverageNetOperatingIncomePercentage"] if rollup else np.nan,
         })
     return pd.DataFrame(out)
@@ -212,6 +217,9 @@ def clean_loans(L: pd.DataFrame, P: pd.DataFrame) -> pd.DataFrame:
         "ss_return_date": L["mostRecentMasterServicerReturnDate"],
         "workout_code": L["workoutStrategyCode"],
         "reporting_date": L["reportingPeriodEndDate"],
+        "advances_outstanding": L[["totalPrincipalInterestAdvancedOutstandingAmount",
+                                   "totalTaxesInsuranceAdvancesOutstandingAmount",
+                                   "otherExpensesAdvancedOutstandingAmount"]].sum(axis=1, min_count=1),
     })
     df = loans.merge(summarize_properties(P), on="loan_id", how="left")
 
@@ -245,7 +253,8 @@ def combine_split_notes(loans: pd.DataFrame) -> pd.DataFrame:
     df = loans.copy()
     df["parent_id"] = df["loan_id"].str.extract(r"^(\d+)")[0].fillna(df["loan_id"])
     sum_cols = ["original_balance", "current_balance", "scheduled_balance", "monthly_pi_due",
-                "beginning_scheduled_balance", "scheduled_principal", "unscheduled_principal"]
+                "beginning_scheduled_balance", "scheduled_principal", "unscheduled_principal",
+                "advances_outstanding"]
     agg = {c: "first" for c in df.columns if c not in sum_cols + ["loan_id", "parent_id"]}
     agg.update({c: "sum" for c in sum_cols})
     agg["loan_id"] = lambda s: " + ".join(s)
@@ -261,6 +270,8 @@ def estimate_trust_share(loans: pd.DataFrame) -> pd.DataFrame:
     ratio = df["ds_annual"] / (df["monthly_pi_due"] * 12)
     share = (1 / ratio).where(ratio.notna() & (ratio > 0))
     share = share.where((share - 1).abs() > 0.05, 1.0).clip(upper=1.0)
+    # Under 1% is not a real pari passu share: usually a debt service figure for a stub period
+    share = share.where(share >= 0.01)
     df["trust_share"] = share
     df["whole_loan_balance_est"] = df["current_balance"] / df["trust_share"]
     return df

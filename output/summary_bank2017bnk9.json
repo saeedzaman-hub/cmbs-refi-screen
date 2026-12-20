@@ -61,5 +61,107 @@
       "LTV": 23,
       "DSCR": 7
     }
+  },
+  "outcomes_base": [
+    {
+      "outcome": "Pays off",
+      "loans": 19,
+      "balance": 305192805.9002243,
+      "projected_loss": 0.0,
+      "share_of_balance": 0.5266545143408164
+    },
+    {
+      "outcome": "Extends / pays down",
+      "loans": 3,
+      "balance": 51861612.85907267,
+      "projected_loss": 0.0,
+      "share_of_balance": 0.08949474563353815
+    },
+    {
+      "outcome": "Extends / modifies",
+      "loans": 4,
+      "balance": 96810141.57636103,
+      "projected_loss": 0.0,
+      "share_of_balance": 0.16705996048882168
+    },
+    {
+      "outcome": "Stuck, loss likely",
+      "loans": 2,
+      "balance": 23256570.258713953,
+      "projected_loss": 8258262.934494162,
+      "share_of_balance": 0.04013258988431179
+    },
+    {
+      "outcome": "Liquidation",
+      "loans": 2,
+      "balance": 102372251.86,
+      "projected_loss": 66023980.058475524,
+      "share_of_balance": 0.1766581896525118
+    }
+  ],
+  "waterfall_base": {
+    "pool_balance": 772455936.7099999,
+    "total_projected_loss": 74282242.99296968,
+    "pool_loss": 74282242.99296968,
+    "rake_loss": 0.0,
+    "loss_pct_of_pool": 0.09616372852197674,
+    "vrr_share": 0.050000000005825586,
+    "highest_class_hit": "D",
+    "classes_wiped_out": [
+      "E",
+      "F",
+      "G"
+    ]
+  },
+  "outcomes_stress": [
+    {
+      "outcome": "Pays off",
+      "loans": 10,
+      "balance": 141946870.6139793,
+      "projected_loss": 0.0,
+      "share_of_balance": 0.24494994233200912
+    },
+    {
+      "outcome": "Extends / pays down",
+      "loans": 8,
+      "balance": 96845935.286245,
+      "projected_loss": 0.0,
+      "share_of_balance": 0.16712172773408754
+    },
+    {
+      "outcome": "Extends / modifies",
+      "loans": 7,
+      "balance": 213261612.85907266,
+      "projected_loss": 0.0,
+      "share_of_balance": 0.36801388819287234
+    },
+    {
+      "outcome": "Stuck, loss likely",
+      "loans": 3,
+      "balance": 25066711.83507498,
+      "projected_loss": 11162634.75076851,
+      "share_of_balance": 0.0432562520885192
+    },
+    {
+      "outcome": "Liquidation",
+      "loans": 2,
+      "balance": 102372251.86,
+      "projected_loss": 68401099.82965198,
+      "share_of_balance": 0.17665818965251182
+    }
+  ],
+  "waterfall_stress": {
+    "pool_balance": 772455936.7099999,
+    "total_projected_loss": 79563734.58042051,
+    "pool_loss": 79563734.58042051,
+    "rake_loss": 0.0,
+    "loss_pct_of_pool": 0.10300100083286796,
+    "vrr_share": 0.050000000005825586,
+    "highest_class_hit": "D",
+    "classes_wiped_out": [
+      "E",
+      "F",
+      "G"
+    ]
   }
 }
