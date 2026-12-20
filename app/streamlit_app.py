@@ -12,7 +12,9 @@ import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from pipeline import compare_deals, load_screen_input  # noqa: E402
+from pipeline import compare_deals, deal_losses, load_screen_input  # noqa: E402
+from outcomes import OUTCOME_DEFAULTS, OUTCOME_ORDER, outcome_summary  # noqa: E402
+from trustee import report_url  # noqa: E402
 from deals import DEALS  # noqa: E402
 from fetch import latest_dgs10  # noqa: E402
 from refi import DEFAULT_ASSUMPTIONS, STRESS, TYPE_LABELS, run_screen, summarize  # noqa: E402
@@ -47,8 +49,8 @@ def edgar_tape(cik):
 
 
 @st.cache_data(show_spinner="Screening all bundled deals...")
-def cached_compare(a_key, stress_key, _a, _stress):
-    return compare_deals(_a, _stress)
+def cached_compare(a_key, stress_key, o_key, _a, _stress, _o):
+    return compare_deals(_a, _stress, outcome_opts=_o)
 
 
 def money(x, d=1):
@@ -71,14 +73,14 @@ def comp_row(name, recon, s):
 st.sidebar.header("Deal")
 mode = st.sidebar.radio("Source", ["Bundled deals", "Search EDGAR", "Upload Exhibit 102"],
                         help="Bundled deals load instantly. Search pulls any CMBS trust's latest tape live from EDGAR.")
-deal_name, deal_link, df, recon = None, None, None, None
+deal_name, deal_link, df, recon, deal_slug = None, None, None, None, None
 
 if mode == "Bundled deals":
     names = {d["name"]: slug for slug, d in DEALS.items()}
     pick = st.sidebar.selectbox("Deal", list(names))
     d = DEALS[names[pick]]
     df, recon = load_bundled(d["slug"])
-    deal_name = d["name"]
+    deal_name, deal_slug = d["name"], d["slug"]
     deal_link = (f"https://www.sec.gov/Archives/edgar/data/{d['cik']}/"
                  f"{d['accession'].replace('-', '')}/{d['file']}")
 elif mode == "Search EDGAR":
@@ -136,6 +138,19 @@ noi_pct = c2.number_input("NOI %", value=int(STRESS["noi_pct"] * 100), step=5)
 cap_bp = c3.number_input("Cap +bp", value=STRESS["cap_bp"], step=25)
 stress = {"rate_bp": rate_bp, "noi_pct": noi_pct / 100, "cap_bp": cap_bp} if stress_on else None
 
+st.sidebar.subheader("Loss assumptions")
+o = dict(OUTCOME_DEFAULTS)
+c1, c2 = st.sidebar.columns(2)
+o["liq_cost"] = c1.number_input("Workout costs %", value=int(OUTCOME_DEFAULTS["liq_cost"] * 100), step=1,
+                                help="Sale costs, special servicer fees and legal, as % of value") / 100
+o["carry_months"] = c2.number_input("Months to resolve", value=OUTCOME_DEFAULTS["carry_months"], step=6,
+                                    help="Months of interest the servicer advances before a bad loan is resolved")
+o["value_method"] = st.sidebar.selectbox(
+    "Property value", ["lower", "appraisal", "income"],
+    format_func={"lower": "Lower of income value and fresh appraisal", "appraisal": "Fresh appraisal first",
+                 "income": "Income / cap rate only"}.get,
+    help="A fresh appraisal is a servicer appraisal dated more than a year after origination.")
+
 st.sidebar.subheader("Terms by property type")
 terms_df = pd.DataFrame(a["terms"]).T
 terms_df.insert(0, "type", terms_df.index.map(TYPE_LABELS))
@@ -163,7 +178,8 @@ st.markdown(
     "Built on the monthly loan tape every public CMBS trust files with the SEC (Form ABS-EE, Exhibit 102)."
     + (f"  \n**Stress case on:** rates +{rate_bp} bp, NOI {noi_pct:+d}%, cap rates +{cap_bp} bp." if stress_on else ""))
 
-tab_deal, tab_compare, tab_method = st.tabs(["Deal screen", "Compare deals", "Method and data"])
+tab_deal, tab_loss, tab_compare, tab_method = st.tabs(
+    ["Deal screen", "Outcomes and bond losses", "Compare deals", "Method and data"])
 
 # ---------------- Deal screen ----------------
 with tab_deal:
@@ -282,12 +298,137 @@ with tab_deal:
             else:
                 lines.append("- To tie out fully, compare the scheduled balance above with the ending pool balance "
                              "in the trust's 10-D for the same month.")
+            if deal_slug:
+                from trustee import class_table
+                ct = class_table(deal_slug)
+                if ct is not None:
+                    cb = ct[ct["kind"].isin(["senior", "sub", "vrr", "rake"])]["current"].sum()
+                    lines.append(f"- Bond classes in the 10-D sum to ${cb:,.2f} vs scheduled loan balance "
+                                 f"${recon['scheduled_balance']:,.2f} (difference ${cb - recon['scheduled_balance']:,.2f}).")
             st.markdown("\n".join(lines))
+
+# ---------------- Outcomes and bond losses ----------------
+OUT_COLORS = {"Pays off": "#2E7D32", "Extends / pays down": "#9CCC65", "Extends / modifies": "#F9A825",
+              "Stuck, loss likely": "#EF6C00", "Liquidation": "#C62828", "Not modeled": "#9E9E9E"}
+
+with tab_loss:
+    if df is None:
+        st.info("Pick a deal in the sidebar.")
+    else:
+        res = run_screen(df, a, stress)
+        w, bonds, ws = deal_losses(res, deal_slug, o)
+        st.subheader(f"{deal_name}: what happens at maturity, and who takes the loss")
+        st.markdown(
+            "The refi test says which loans cannot refinance. This tab takes the next step: the likely outcome "
+            "for each loan (pay off, extend, stuck with the special servicer, or liquidated), the loss when it "
+            "is resolved, and which bond classes absorb that loss.")
+
+        loss_total = w["projected_loss"].sum()
+        losers = w[w["projected_loss"] > 0]
+        k = st.columns(4)
+        k[0].metric("Projected loss", money(loss_total),
+                    f"{ws['loss_pct_of_pool']:.1%} of pool" if ws else None, delta_color="off")
+        k[1].metric("Loans taking a loss", len(losers), money(losers["balance_at_maturity"].sum()) + " balance",
+                    delta_color="off")
+        if ws:
+            k[2].metric("Highest class hit", ws["highest_class_hit"] or "None")
+            k[3].metric("Classes wiped out", ", ".join(ws["classes_wiped_out"]) or "None")
+        nm = w[w["outcome"] == "Not modeled"]
+        if len(nm):
+            st.caption(f"{len(nm)} loan(s) ({money(nm['balance_at_maturity'].sum())}) are not modeled: partial "
+                       "portfolio financials, or no income and no fresh appraisal. Value these by hand.")
+
+        left, right = st.columns([2, 3])
+        with left:
+            st.markdown("**Likely outcome at maturity**")
+            osum = outcome_summary(w)
+            osum["Balance ($M)"] = osum["balance"] / 1e6
+            fig = px.bar(osum, x="Balance ($M)", y="outcome", orientation="h", color="outcome",
+                         color_discrete_map=OUT_COLORS, category_orders={"outcome": OUTCOME_ORDER})
+            fig.update_layout(height=320, showlegend=False, yaxis_title=None, margin=dict(t=10))
+            st.plotly_chart(fig, width="stretch")
+            st.dataframe(osum[["outcome", "loans", "balance", "projected_loss", "share_of_balance"]].rename(columns={
+                "outcome": "Outcome", "loans": "Loans", "balance": "Balance", "projected_loss": "Loss",
+                "share_of_balance": "Share"}), hide_index=True, width="stretch", column_config={
+                "Balance": st.column_config.NumberColumn(format="dollar"),
+                "Loss": st.column_config.NumberColumn(format="dollar"),
+                "Share": st.column_config.NumberColumn(format="percent")})
+        with right:
+            st.markdown("**Capital stack after projected losses**")
+            if bonds is None:
+                st.info("The bond waterfall needs the trust's class balances from its monthly 10-D trustee report. "
+                        "It is on file for the bundled deals; pick one of them to see it.")
+            else:
+                stack = bonds[bonds["kind"].isin(["senior", "sub", "vrr"]) & (bonds["current"] > 0)].copy()
+                stack = stack.sort_values("order", ascending=False)
+                long = pd.concat([
+                    stack.assign(part="Remaining", amt=stack["balance_after"] / 1e6),
+                    stack.assign(part="Projected loss", amt=stack["projected_loss"] / 1e6)])
+                fig2 = px.bar(long, x="amt", y="cls", color="part", orientation="h",
+                              color_discrete_map={"Remaining": "#90A4AE", "Projected loss": "#C62828"},
+                              category_orders={"cls": stack["cls"].tolist()[::-1]})
+                fig2.update_layout(height=420, legend_title=None, yaxis_title=None, xaxis_title="Balance ($M)",
+                                   margin=dict(t=10), xaxis_type="log")
+                st.plotly_chart(fig2, width="stretch")
+                st.caption("Log scale so the small bottom classes are visible. Losses run from the bottom class up; "
+                           "a vertical risk retention interest (RR / VRR), if any, takes its pro rata share.")
+
+        if bonds is not None:
+            st.markdown("**Bond classes**")
+            bt = bonds[bonds["current"] > 0].copy()
+            bt["kind"] = bt["kind"].map({"senior": "Senior", "sub": "Subordinate", "vrr": "Vertical risk retention",
+                                         "rake": "Loan-specific"})
+            st.dataframe(bt[["cls", "kind", "original", "current", "writedowns_to_date", "support_now",
+                             "pool_loss_to_first_hit", "projected_loss", "pct_written_down", "support_after"]].rename(
+                columns={"cls": "Class", "kind": "Type", "original": "Original", "current": "Current",
+                         "writedowns_to_date": "Losses to date", "support_now": "Credit support now",
+                         "pool_loss_to_first_hit": "Pool loss before first hit", "projected_loss": "Projected loss",
+                         "pct_written_down": "% written down", "support_after": "Credit support after"}),
+                hide_index=True, width="stretch", column_config={
+                    **{c: st.column_config.NumberColumn(format="dollar") for c in
+                       ["Original", "Current", "Losses to date", "Pool loss before first hit", "Projected loss"]},
+                    **{c: st.column_config.NumberColumn(format="percent") for c in
+                       ["Credit support now", "% written down", "Credit support after"]}})
+            url = report_url(deal_slug)
+            st.caption(f"Class balances from the [November 2026 trustee report (10-D, Exhibit 99.1)]({url}). "
+                       "Losses to date: drop below original balance on subordinate classes, which receive no "
+                       "principal until the seniors are repaid. Interest-only (X) classes carry no principal and "
+                       "are left out.")
+            if ws["rake_loss"] > 0:
+                st.caption(f"{money(ws['rake_loss'])} of loss is absorbed by loan-specific classes before it reaches "
+                           "the pool.")
+
+        st.markdown("**Loans taking a loss, and why**")
+        if losers.empty:
+            st.success("No projected losses under these assumptions.")
+        for _, r in losers.sort_values("projected_loss", ascending=False).iterrows():
+            st.markdown(
+                f"**{r['property_name']}** (loan {r['loan_id']}, {r['property_type']}): {r['outcome'].lower()}. "
+                f"Balance {money(r['balance_at_maturity'])}, trust's share of value {money(r['value_trust'])} "
+                f"({r['value_basis']}), loss **{money(r['projected_loss'])} ({r['loss_severity']:.0%})**."
+                + (f" _{r['drivers']}_" if r["drivers"] else ""))
+
+        with st.expander("All loans in the window: outcome detail"):
+            cols = {"loan_id": "Loan", "property_name": "Property", "property_type": "Type",
+                    "maturity_date": "Maturity", "test_result": "Refi test", "outcome": "Outcome",
+                    "balance_at_maturity": "Bal at maturity", "value_trust": "Value (trust share)",
+                    "value_basis": "Value basis", "value_ltv": "LTV on value", "advances": "Advances",
+                    "carry": "Carry", "exposure": "Exposure", "recovery": "Recovery",
+                    "projected_loss": "Loss", "loss_severity": "Severity", "drivers": "Drivers"}
+            ov = w.copy()
+            ov["outcome"] = pd.Categorical(ov["outcome"], OUTCOME_ORDER[::-1], ordered=True)
+            ov = ov.sort_values(["outcome", "projected_loss"], ascending=False)[list(cols)].rename(columns=cols)
+            st.dataframe(ov, hide_index=True, width="stretch", height=480, column_config={
+                "Maturity": st.column_config.DateColumn(format="MMM YYYY"),
+                **{c: st.column_config.NumberColumn(format="dollar") for c in
+                   ["Bal at maturity", "Value (trust share)", "Advances", "Carry", "Exposure", "Recovery", "Loss"]},
+                **{c: st.column_config.NumberColumn(format="percent") for c in ["LTV on value", "Severity"]}})
+            st.download_button("Download outcomes (CSV)", w.to_csv(index=False), "loan_outcomes.csv", "text/csv")
 
 # ---------------- Compare deals ----------------
 with tab_compare:
     st.markdown("Same assumptions applied to every bundled deal. Change the sidebar inputs and the table updates.")
-    comp = cached_compare(str(a), str(stress), a, stress)
+    comp = cached_compare(str(a), str(stress), str(o), a, stress, o)
     if df is not None and mode != "Bundled deals":
         comp = pd.concat([comp, pd.DataFrame([comp_row(f"{deal_name} (loaded)", recon,
                                                         summarize(run_screen(df, a, stress)))])])
@@ -299,8 +440,11 @@ with tab_compare:
         **{c: st.column_config.NumberColumn(format="dollar") for c in
            ["Pool balance", "Defeased", "Balance in window", "Fail balance", "Total gap"]},
         "Fail % of window": st.column_config.NumberColumn(format="percent"),
+        "Projected loss": st.column_config.NumberColumn(format="dollar"),
+        "Loss % of pool": st.column_config.NumberColumn(format="percent"),
     })
-    st.caption("Fail % of window = balance of loans that fail divided by balance maturing in the window.")
+    st.caption("Fail % of window = balance of loans that fail divided by balance maturing in the window. "
+               "Projected loss and highest class hit come from the Outcomes and bond losses tab.")
 
 # ---------------- Method ----------------
 with tab_method:
@@ -318,6 +462,17 @@ comes from FRED (series DGS10).
    debt yield (income / min debt yield) and LTV (income / cap rate x max LTV).
 4. **Gap** = balance at maturity minus max new loan. Pass if no gap, Marginal if the gap is under the band,
    Fail otherwise.
+
+5. **Likely outcome.** Value today = income / cap rate, or the lower of that and a fresh servicer appraisal
+   (dated more than a year after origination). Loans already in foreclosure, REO, bankruptcy, note sale or DPO,
+   or 90+ days late, are Liquidation. Pass = Pays off. Marginal = Extends / pays down. A Fail with value still
+   above the balance = Extends / modifies (the sponsor has equity to protect). A Fail with value below the
+   balance = Stuck, loss likely.
+6. **Loss** = balance at maturity + advances outstanding + months of carry at the note rate, minus the trust's
+   share of value after workout costs. Only Stuck and Liquidation loans take a loss.
+7. **Bond waterfall.** Class balances come from the same month's trustee report (10-D, Exhibit 99.1). A vertical
+   risk retention interest takes its pro rata share; the rest is written off from the bottom class up, and the
+   senior A classes share pro rata. Loan-specific (rake) classes absorb their own loan's loss first.
 
 **How messy data is handled**
 - Partial-year NOI (3, 6 or 9 months) is annualized from the statement dates and flagged.
@@ -337,6 +492,10 @@ comes from FRED (series DGS10).
 - Value comes from an assumed cap rate, not an appraisal. LTV binds most often, so results are most sensitive
   to cap rates.
 - Exhibit 102 has no servicer watchlist field; special servicing uses transfer and return dates.
+- Outcome rules are rules of thumb, not a default model. Losses are taken at once: no timing, no interest
+  shortfalls, no appraisal reduction effects on interest, and no paydown of the seniors before the loss.
+- Value from income understates lightly leased properties with lease-up upside; switch the value basis to
+  test that.
 - Servicers fill some fields differently, so a new deal deserves a quick review of the data checks.
 - Not investment advice. Built from public SEC filings for educational purposes.
 """)
